@@ -54,7 +54,6 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.policy impo
     UnpoolerShape,
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.gemm.unpooler import (
-    MAX_M,
     Unpooler,
 )
 from vllm.platforms import current_platform
@@ -63,6 +62,7 @@ from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
 
 from ..moe import ErgoMLP, ErgoMoE
 from ..ops import qkv_tcgen05
+from ..ops.small_m_gemm import SmallMLinear
 from . import DecodeConfig
 from . import global_attention as ga
 from . import qkv_front as qf
@@ -105,10 +105,15 @@ def uniform_decode(md, q: int, b: int) -> bool:
     )
 
 
+# From this many rows the swapAB tcgen05 GEMM beat the Unpooler (and above its
+# 16, cuBLAS + the mailbox's publisher) in the TP8 decode chain.
+SWAPAB_MIN_M = 9
+
+
 class Gemm:
-    """out = x @ W^T, published into `mailbox` if given: the Unpooler up to
-    its MAX_M rows, cuBLAS (and the mailbox's publisher) above, where the
-    Unpooler is slower in the decode chain."""
+    """out = x @ W^T, published into `mailbox` if given: the Unpooler below
+    SWAPAB_MIN_M rows, the swapAB tcgen05 GEMM (same publish protocol) from
+    there."""
 
     def __init__(
         self,
@@ -118,20 +123,15 @@ class Gemm:
         shape: UnpoolerShape,
         rows: tuple[int, ...],
     ) -> None:
-        self.weight, self.mailbox = weight, mailbox
-        small = tuple(m for m in rows if m <= MAX_M)
+        small = tuple(m for m in rows if m < SWAPAB_MIN_M)
         self.unpooler = Unpooler(weight, mailbox, shape=shape, rows=small)
-        self.publisher = None
-        if mailbox is not None and max(rows, default=0) > MAX_M:
-            self.publisher = mailbox.compile_publish()
+        big = tuple(m for m in rows if m >= SWAPAB_MIN_M)
+        self.swapab = SmallMLinear(weight, mailbox, rows=big) if big else None
 
     def run(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] <= MAX_M:
+        if x.shape[0] < SWAPAB_MIN_M:
             return self.unpooler.run(x, out)
-        torch.mm(x, self.weight.t(), out=out)
-        if self.mailbox is not None:
-            self.mailbox.publish(self.publisher, out)
-        return out
+        return self.swapab.run(x, out)
 
 
 class DecodeLayer:

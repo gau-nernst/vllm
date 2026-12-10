@@ -95,15 +95,16 @@ def _tma_load_2d(dst, tmap, c0, c1, bar, policy, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _tc_alloc(dst, *, loc=None, ip=None):
-    """Allocate all 512 TMEM columns (warp-wide); the address goes to shared `dst`."""
-    _asm(None, [Int32(dst)], "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], 512;",
+def _tc_alloc(dst, cols: int, *, loc=None, ip=None):
+    """Allocate `cols` TMEM columns (warp-wide); the address goes to shared `dst`."""
+    _asm(None, [Int32(dst)], f"tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], {cols};",
          "r,~{memory}", True, loc, ip)
 
 
 @dsl_user_op
-def _tc_dealloc(*, loc=None, ip=None):
-    _asm(None, [Int32(0)], "tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, 512;", "r,~{memory}", True, loc, ip)
+def _tc_dealloc(cols: int, *, loc=None, ip=None):
+    _asm(None, [Int32(0)], f"tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, {cols};", "r,~{memory}", True,
+         loc, ip)
 
 
 @dsl_user_op
@@ -184,6 +185,8 @@ class SwapAbGemm:
         self.mma_n, self.split_k, self.stages, self.use_pdl = mma_n, split_k, num_stages, use_pdl
         self.x_stage = mma_n * BK * 2
         self.max_owned = (mma_n + split_k - 1) // split_k
+        # The FP32 accumulator: mma_n columns, allocated as a power of two >= 32.
+        self.tmem_cols = max(32, 1 << (mma_n - 1).bit_length())
         # The split-K partials live over the W ring.
         assert split_k * self.max_owned * HEAD_DIM * 4 <= num_stages * W_STAGE
 
@@ -285,7 +288,7 @@ class SwapAbGemm:
         _tcgen05.fence_before_thread_sync()
         cute.arch.barrier(barrier_id=BAR_DRAIN, number_of_threads=128)
         if warp == 0:
-            _tc_dealloc()
+            _tc_dealloc(self.tmem_cols)
 
 
 # ---- Kernel 1: fused QKV epilogue on the core ----
@@ -413,7 +416,7 @@ class TiledQkvTcgen05(SwapAbGemm):
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
             if warp == 0:
-                _tc_alloc(Int32(taddr.toint()))
+                _tc_alloc(Int32(taddr.toint()), self.tmem_cols)
                 cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
             mbarrier_wait_address(tmem_full, Int32(0))
             _tcgen05.fence_after_thread_sync()
