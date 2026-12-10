@@ -282,7 +282,7 @@ class SmallMGemm(SwapAbGemm):
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
             if warp == 0:
-                _tc_alloc(Int32(taddr.toint()), self.tmem_cols)
+                _tc_alloc(Int32(taddr.toint()))
                 cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
             mbarrier_wait_address(tmem_full, Int32(0))
             _tcgen05.fence_after_thread_sync()

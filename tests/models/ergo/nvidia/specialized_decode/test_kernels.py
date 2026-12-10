@@ -226,6 +226,50 @@ def test_qkv_tcgen05(m, kind, use_rope, hq, hkv):
     assert torch.equal(cache, cache_ref)
 
 
+
+@pytest.mark.parametrize("m", [1, 9, 64, 200])
+@pytest.mark.parametrize("use_rope", [True, False])
+@pytest.mark.parametrize("hq,hkv", [(8, 1), (64, 8)])
+def test_qkv_tcgen05_vs_normal_path(m, use_rope, hq, hkv):
+    """The tcgen05 QKV kernel vs the normal path's GEMM +
+    fused_muse_spark_qknorm_rope_kv_insert, FP8 cache and query with
+    non-unit scales: the cache bytes match; the query may differ by one
+    E4M3 step where the two RoPE codes round q differently (rare)."""
+    from vllm.models.ergo.nvidia.ops import qkv_tcgen05
+
+    d, eps, pages, page = 128, 1e-6, 64, 64
+    dev = torch.device("cuda")
+    torch.manual_seed(m + hq)
+    inv = 1.0 / (10000.0 ** (torch.arange(0, d, 2, device=dev).float() / d))
+    freqs = torch.arange(4096, device=dev).float()[:, None] * inv
+    cos_sin = torch.cat([freqs.cos(), freqs.sin()], dim=-1) if use_rope else None
+    qw, kw = torch.rand(d, device=dev) + 0.5, torch.rand(d, device=dev) + 0.5
+    x = (torch.randint(-2, 3, (m, H), device=dev) / 4).bfloat16()
+    w = (torch.randint(-2, 3, ((hq + 2 * hkv) * d, H), device=dev) / 8).bfloat16()
+    positions = torch.randint(0, 4096, (m,), device=dev)
+    slots = torch.randperm(pages * page, device=dev)[:m]
+    slots[::3] = -1
+    scales = torch.tensor([0.37, 1.83, 0.61], device=dev)  # k, v, q
+    cache_ref = torch.zeros(pages, hkv, page, 2 * d, device=dev, dtype=torch.uint8)
+    q_ref = torch.empty(m, hq * d, device=dev, dtype=torch.float8_e4m3fn)
+    ops.fused_muse_spark_qknorm_rope_kv_insert(
+        x @ w.t(), positions, hq, hkv, d, eps, cos_sin_cache=cos_sin,
+        rotary_dim=d if use_rope else 0, slot_mapping=slots, kv_cache=cache_ref,
+        block_size=page, kv_cache_dtype="fp8", k_scale=scales[0],
+        v_scale=scales[1], q_fp8_out=q_ref, q_scale=scales[2], q_weight=qw,
+        k_weight=kw,
+    )  # fmt: skip
+    inv_k, inv_v, inv_q = (1 / scales.cpu()).tolist()
+    cache = torch.zeros_like(cache_ref)
+    q = torch.empty_like(q_ref)
+    qkv_tcgen05.fused_ergo_qkv_tiled(
+        x, w, qw, kw, positions, cos_sin, slots, cache, q, eps, (inv_k, inv_v),
+        inv_q_scale=inv_q,
+    )  # fmt: skip
+    assert torch.equal(cache, cache_ref)
+    diff = (q.view(torch.uint8).int() - q_ref.view(torch.uint8).int()).abs()
+    assert diff.max() <= 1 and (diff > 0).float().mean() < 1e-3
+
 # wo and shared down share the [8192, 1024] shape.
 GEMM_SHAPES = [("wo", 8192, 1024), ("shared_up", 1024, 8192)]
 
@@ -243,7 +287,7 @@ def _gemm(name, weight, mailbox, m):
 @pytest.mark.parametrize("m", GEMM_ROWS)
 @pytest.mark.parametrize("shape", GEMM_SHAPES)
 def test_gemm(m, shape):
-    """Exact GEMMs: the Unpooler up to 16 rows, cuBLAS above."""
+    """Exact GEMMs: the Unpooler below 9 rows, the swapAB GEMM from 9."""
     name, n, k = shape
     dev = torch.device("cuda")
     torch.manual_seed(m + n + k)

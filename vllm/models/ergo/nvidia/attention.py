@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.attention import Attention
@@ -15,6 +16,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
@@ -128,13 +130,17 @@ class ErgoAttention(nn.Module):
             and query_quant.group_shape.is_per_tensor()
         )
         # Up to this many rows the tcgen05 kernel runs wqkv and the norm/RoPE/
-        # insert in one launch (0: off); the layer is checked at the first
-        # call with a cache.
+        # insert in one launch (0: off); the cache layout is checked at the
+        # first call with a cache.
         self.tcgen05_rows = 0
         if (
             self.fuse_kv_insert
             and current_platform.is_device_capability_family(100)
-            and not self.attn.calculate_kv_scales
+            # It writes an E4M3 cache.
+            and self.attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
+            and isinstance(self.wqkv.quant_method, UnquantizedLinearMethod)
+            and self.wqkv.weight.dtype == torch.bfloat16
+            and not envs.VLLM_BATCH_INVARIANT
         ):
             from .ops import qkv_tcgen05
 
@@ -142,6 +148,7 @@ class ErgoAttention(nn.Module):
                 self.wqkv.num_heads + 2 * self.wqkv.num_kv_heads
             )
         self.tcgen05_inv_scales: list[float] | None = None
+        self.tcgen05_layout_checked = False
 
     def forward(
         self, positions: torch.Tensor, x: torch.Tensor, sequence_parallel: bool
@@ -149,8 +156,14 @@ class ErgoAttention(nn.Module):
         """Under sequence parallelism `x` and the output are token shards."""
         if sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
+        if self.tcgen05_rows and self.tcgen05_inv_scales is None:
+            self._tcgen05_prepare(x.device)
         q = None
-        if x.shape[0] <= self.tcgen05_rows:
+        if (
+            0 < x.shape[0] <= self.tcgen05_rows
+            and x.is_contiguous()
+            and x.data_ptr() % 16 == 0
+        ):
             q = self._tcgen05_qkv(x, positions)
         if q is not None:
             output = self.attn(q, None, None, output_dtype=x.dtype)
@@ -193,6 +206,25 @@ class ErgoAttention(nn.Module):
             else output
         )
 
+    def _tcgen05_prepare(self, device: torch.device) -> None:
+        """At the first forward (eager: the profile run), compile every row
+        count's variant, never during graph capture or serving, and take the
+        FP32 reciprocals of the fixed scales, as the stock op: (k, v, q)."""
+        from .ops import qkv_tcgen05
+
+        attn = self.attn
+        n, k = self.wqkv.weight.shape
+        qkv_tcgen05.prepare(
+            range(1, self.tcgen05_rows + 1),
+            n // self.head_dim,
+            k,
+            device,
+            kv_fp8=(attn.kv_cache_dtype.startswith("fp8"),),
+            q_fp8=(self.fp8_query,),
+        )
+        scales = (attn._k_scale_float, attn._v_scale_float, attn._q_scale_float)
+        self.tcgen05_inv_scales = (1 / torch.tensor(scales, dtype=torch.float32)).tolist()
+
     def _tcgen05_qkv(
         self, x: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor | None:
@@ -202,27 +234,16 @@ class ErgoAttention(nn.Module):
         from .ops import qkv_tcgen05
 
         attn, rope = self.attn, self.rotary_emb
+        kv_fp8 = attn.kv_cache_dtype.startswith("fp8")
         _, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
         if slot_mapping is None or kv_cache.numel() == 0:
             return None
         cos_sin = None if rope is None else rope.cos_sin_cache
-        if self.tcgen05_inv_scales is None:
+        if not self.tcgen05_layout_checked:
+            self.tcgen05_layout_checked = True
             if qkv_tcgen05.unsupported(self.wqkv.weight, kv_cache, cos_sin):
                 self.tcgen05_rows = 0
                 return None
-            # FP32 reciprocals, as the stock op: (k, v, q) for FP8 cache/query.
-            scales = (attn._k_scale_float, attn._v_scale_float, attn._q_scale_float)
-            self.tcgen05_inv_scales = (1 / torch.tensor(scales)).tolist()
-            # Every row count's variant now, not mid-serving (eager steps too).
-            n, k = self.wqkv.weight.shape
-            qkv_tcgen05.prepare(
-                range(1, self.tcgen05_rows + 1),
-                n // self.head_dim,
-                k,
-                x.device,
-                kv_fp8=(kv_cache.dtype != torch.bfloat16,),
-                q_fp8=(self.fp8_query,),
-            )
         inv_k, inv_v, inv_q = self.tcgen05_inv_scales
         q = x.new_empty(
             (x.shape[0], self.q_size),
@@ -239,7 +260,7 @@ class ErgoAttention(nn.Module):
             kv_cache,
             q,
             self.eps,
-            (inv_k, inv_v) if kv_cache.dtype != torch.bfloat16 else (1.0, 1.0),
+            (inv_k, inv_v) if kv_fp8 else (1.0, 1.0),
             inv_q_scale=inv_q if self.fp8_query else None,
         )
 

@@ -95,16 +95,16 @@ def _tma_load_2d(dst, tmap, c0, c1, bar, policy, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _tc_alloc(dst, cols: int, *, loc=None, ip=None):
-    """Allocate `cols` TMEM columns (warp-wide); the address goes to shared `dst`."""
-    _asm(None, [Int32(dst)], f"tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], {cols};",
+def _tc_alloc(dst, *, loc=None, ip=None):
+    """Allocate all 512 TMEM columns (warp-wide), so the base the MMA and drain use is 0; the
+    address goes to shared `dst`."""
+    _asm(None, [Int32(dst)], "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], 512;",
          "r,~{memory}", True, loc, ip)
 
 
 @dsl_user_op
-def _tc_dealloc(cols: int, *, loc=None, ip=None):
-    _asm(None, [Int32(0)], f"tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, {cols};", "r,~{memory}", True,
-         loc, ip)
+def _tc_dealloc(*, loc=None, ip=None):
+    _asm(None, [Int32(0)], "tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, 512;", "r,~{memory}", True, loc, ip)
 
 
 @dsl_user_op
@@ -185,8 +185,6 @@ class SwapAbGemm:
         self.mma_n, self.split_k, self.stages, self.use_pdl = mma_n, split_k, num_stages, use_pdl
         self.x_stage = mma_n * BK * 2
         self.max_owned = (mma_n + split_k - 1) // split_k
-        # The FP32 accumulator: mma_n columns, allocated as a power of two >= 32.
-        self.tmem_cols = max(32, 1 << (mma_n - 1).bit_length())
         # The split-K partials live over the W ring.
         assert split_k * self.max_owned * HEAD_DIM * 4 <= num_stages * W_STAGE
 
@@ -288,18 +286,15 @@ class SwapAbGemm:
         _tcgen05.fence_before_thread_sync()
         cute.arch.barrier(barrier_id=BAR_DRAIN, number_of_threads=128)
         if warp == 0:
-            _tc_dealloc(self.tmem_cols)
+            _tc_dealloc()
 
 
 # ---- Kernel 1: fused QKV epilogue on the core ----
 
 class TiledQkvTcgen05(SwapAbGemm):
     def __init__(self, mma_n: int, split_k: int = 8, num_stages: int = 10, kv_fp8: bool = False,
-                 use_pdl: bool = True, trigger: str = "wait", q_fp8: bool = False) -> None:
+                 use_pdl: bool = True, q_fp8: bool = False) -> None:
         super().__init__(mma_n, split_k, num_stages, use_pdl)
-        # When dependents may launch: "wait" right after this grid's own PDL wait, "start" before it.
-        assert trigger in ("wait", "start")
-        self.trigger = trigger
         self.kv_fp8 = kv_fp8
         self.q_fp8 = q_fp8
         self.elem_bytes = 1 if kv_fp8 else 2
@@ -401,11 +396,9 @@ class TiledQkvTcgen05(SwapAbGemm):
             self.mma(w_ring, x_ring, wfull, xfull, empty, tmem_full, nk)
         elif warp == 7:
             if cutlass.const_expr(self.use_pdl):
-                if cutlass.const_expr(self.trigger == "start"):
-                    cute.arch.griddepcontrol_launch_dependents()
+                # Triggering before the wait measured the same.
                 cute.arch.griddepcontrol_wait()
-                if cutlass.const_expr(self.trigger == "wait"):
-                    cute.arch.griddepcontrol_launch_dependents()
+                cute.arch.griddepcontrol_launch_dependents()
             for u in cutlass.range(lane, ntok, 32, unroll=1):
                 tok = Int64(m0 + rank + u * split_k)
                 _st_shared_s64(s_slot + 8 * u, load_global_s64_address(slots + tok * 8, ordered=True))
@@ -416,7 +409,7 @@ class TiledQkvTcgen05(SwapAbGemm):
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
             if warp == 0:
-                _tc_alloc(Int32(taddr.toint()), self.tmem_cols)
+                _tc_alloc(Int32(taddr.toint()))
                 cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
             mbarrier_wait_address(tmem_full, Int32(0))
             _tcgen05.fence_after_thread_sync()
@@ -650,7 +643,7 @@ def pick_tiled_cfg(m: int, num_heads: int = 10, k: int = 8192, sm_count: int = 1
     split_k = 1
     for sk in (8, 6, 4, 3, 2, 1):
         budget = (sm_count * 85 // 100) if sk >= 6 else sm_count
-        if tiles * sk <= budget:
+        if tiles * sk <= budget and sk <= k // BK:
             split_k = sk
             break
     stage_bytes = (HEAD_DIM + mma_n) * BK * 2
@@ -660,10 +653,10 @@ def pick_tiled_cfg(m: int, num_heads: int = 10, k: int = 8192, sm_count: int = 1
 
 
 @cache
-def compile_tiled(mma_n: int, split_k: int, num_stages: int, kv_fp8: bool = False, use_pdl: bool = True,
-                  trigger: str = "wait", q_fp8: bool = False):
+def compile_tiled(mma_n: int, split_k: int, num_stages: int, kv_fp8: bool, use_pdl: bool, q_fp8: bool):
+    """Cached by these positional arguments: every caller passes all of them, in order."""
     return cute.compile(
-        TiledQkvTcgen05(mma_n, split_k, num_stages, kv_fp8, use_pdl, trigger, q_fp8),
+        TiledQkvTcgen05(mma_n, split_k, num_stages, kv_fp8, use_pdl, q_fp8),
         Int64(0), Int64(0), Int32(8192),
         Int64(0), Int64(0), Int64(16), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
         Int32(1), Int32(8), Int32(1), Int32(1), Int32(4),
@@ -688,7 +681,6 @@ def fused_ergo_qkv_tiled(
     use_pdl: bool = True,
     cfg: tuple[int, int, int] | None = None,
     inv_q_scale: float | None = None,
-    trigger: str = "wait",
 ) -> torch.Tensor:
     m, k = x.shape
     # The tensor maps assume dense rows and 16-byte aligned bases.
@@ -703,7 +695,7 @@ def fused_ergo_qkv_tiled(
     num_heads = hq + 2 * hkv
     sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
     mma_n, split_k, num_stages = cfg or pick_tiled_cfg(m, num_heads, k, sm_count)
-    fn = compile_tiled(mma_n, split_k, num_stages, kv_fp8, use_pdl, trigger, q_fp8)
+    fn = compile_tiled(mma_n, split_k, num_stages, kv_fp8, use_pdl, q_fp8)
     fn(
         w.data_ptr(), x.data_ptr(), k,
         q_out.data_ptr(),
@@ -754,7 +746,7 @@ def prepare(rows, num_heads: int, k: int, device: torch.device | None = None, kv
     for m in rows:
         for kv in kv_fp8:
             for q in q_fp8:
-                compile_tiled(*pick_tiled_cfg(m, num_heads, k, sm_count), kv, q_fp8=q)
+                compile_tiled(*pick_tiled_cfg(m, num_heads, k, sm_count), kv, True, q)
 
 
 # Normal-path gate: up to this many rows, per output heads (hq + 2 * hkv; Ergo TP8/4/2/1), the
