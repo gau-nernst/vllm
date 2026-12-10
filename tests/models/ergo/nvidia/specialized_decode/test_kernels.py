@@ -168,6 +168,64 @@ def test_qkv_front(m, kind, use_rope):
     assert torch.equal(cache, cache_ref)
 
 
+@pytest.mark.parametrize("m", [*GEMM_ROWS, 65, 100, 128])
+@pytest.mark.parametrize("kind", ["bf16", "fp8", "fp8_query"])
+@pytest.mark.parametrize("use_rope", [True, False])
+@pytest.mark.parametrize("hq,hkv", [(8, 1), (16, 2)])
+def test_qkv_tcgen05(m, kind, use_rope, hq, hkv):
+    """The tcgen05 QKV kernel bitwise vs GEMM + fused_qk_norm_rope +
+    reshape_and_cache_flash, as test_qkv_front (both token epilogues). With
+    an FP8 query, q is the reference rounded to BF16, times the FP32 inverse
+    scale, saturated to E4M3 (as the attention layer's query quantization)."""
+    from vllm.models.ergo.nvidia.ops import qkv_tcgen05
+
+    d, eps = 128, 1e-5
+    dev = torch.device("cuda")
+    torch.manual_seed(m + hq)
+    inv = 1.0 / (10000.0 ** (torch.arange(0, d, 2, device=dev).float() / d))
+    freqs = torch.arange(131072, device=dev).float()[:, None] * inv
+    cos_sin = torch.cat([freqs.cos(), freqs.sin()], dim=-1) if use_rope else None
+    qw, kw = torch.rand(d, device=dev) + 0.5, torch.rand(d, device=dev) + 0.5
+    x = (torch.randint(-2, 3, (m, H), device=dev) / 4).bfloat16()
+    w = (torch.randint(-2, 3, ((hq + 2 * hkv) * d, H), device=dev) / 8).bfloat16()
+    pages, page = 64, 16 if m % 2 else 64
+    dtype = torch.bfloat16 if kind == "bf16" else torch.uint8
+    cache_ref = torch.zeros(pages, hkv, page, 2 * d, device=dev, dtype=dtype)
+    cache = cache_ref.clone()
+    positions = torch.randint(0, 100000, (m,), device=dev)
+    slots = torch.randperm(pages * page, device=dev)[:m]
+    if m > 2:
+        slots[m // 2] = -1
+    if m > 16:
+        slots[1] = slots[-1] = -1
+    qkv = x @ w.t()
+    ops.fused_qk_norm_rope(
+        qkv, hq, hkv, hkv, d, eps, qw, kw, cos_sin, False,
+        positions if use_rope else None,
+    )  # fmt: skip
+    q_ref, k, v = qkv.split([hq * d, hkv * d, hkv * d], dim=-1)
+    kc, vc = cache_ref.transpose(1, 2).split(d, dim=-1)
+    one = torch.ones((), device=dev)
+    torch.ops._C_cache_ops.reshape_and_cache_flash(
+        k.reshape(m, hkv, d), v.reshape(m, hkv, d), kc, vc, slots,
+        "auto" if kind == "bf16" else "fp8", one, one,
+    )  # fmt: skip
+    assert qkv_tcgen05.unsupported(w, cache, cos_sin) is None
+    inv_q = None
+    q = torch.empty(m, hq * d, device=dev, dtype=torch.bfloat16)
+    if kind == "fp8_query":
+        inv_q = 1.0 / torch.tensor(0.37, dtype=torch.float32)
+        q_ref = (q_ref.float() * inv_q.to(dev)).clamp(-448, 448)
+        q_ref = q_ref.to(torch.float8_e4m3fn).view(torch.uint8)
+        q = torch.empty(m, hq * d, device=dev, dtype=torch.uint8)
+    qkv_tcgen05.fused_ergo_qkv_tiled(
+        x, w, qw, kw, positions, cos_sin, slots, cache, q, eps,
+        inv_q_scale=None if inv_q is None else inv_q.item(),
+    )  # fmt: skip
+    assert torch.equal(q, q_ref)
+    assert torch.equal(cache, cache_ref)
+
+
 # wo and shared down share the [8192, 1024] shape.
 GEMM_SHAPES = [("wo", 8192, 1024), ("shared_up", 1024, 8192)]
 

@@ -62,6 +62,7 @@ from vllm.utils.torch_utils import aux_stream
 from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
 
 from ..moe import ErgoMLP, ErgoMoE
+from ..ops import qkv_tcgen05
 from . import DecodeConfig
 from . import global_attention as ga
 from . import qkv_front as qf
@@ -245,7 +246,13 @@ class SpecializedDecode:
         self.attn_out = buffer("attn_out", layers[0].attention.q_size, torch.bfloat16)
         # Per attention layer: why it runs the stock attention (None: ours).
         self.attn_fallback: dict[str, str | None] = {}
-        qf.prepare(rows=self.rows)
+        attention = layers[0].attention
+        qkv_tcgen05.prepare(
+            self.rows,
+            attention.wqkv.weight.shape[0] // attention.head_dim,
+            attention.wqkv.weight.shape[1],
+            self.device,
+        )
         shared = layers[-1].feed_forward.shared_expert.up_proj.weight.shape[0]
         self.shared_up = buffer("shared_up", shared, torch.bfloat16)
         self.partial = buffer("partial", H, torch.bfloat16)
@@ -361,7 +368,7 @@ class SpecializedDecode:
         if slot_mapping is None:
             return "no slot mapping"
         rope = attention.rotary_emb
-        return qf.unsupported(
+        return qkv_tcgen05.unsupported(
             attention.wqkv.weight,
             kv_cache,
             None if rope is None else rope.cos_sin_cache,
@@ -382,7 +389,7 @@ class SpecializedDecode:
         attention = layer.attention
         attn, rope, b = attention.attn, attention.rotary_emb, x.shape[0]
         md, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
-        q = qf.qkv_front(
+        q = qkv_tcgen05.fused_ergo_qkv_tiled(
             x,
             attention.wqkv.weight,
             attention.q_norm.weight,

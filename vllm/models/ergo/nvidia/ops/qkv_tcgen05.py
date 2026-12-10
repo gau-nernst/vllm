@@ -39,13 +39,21 @@ from cutlass.experimental.cuda import TensorMap, TensorMapFloatOOBFill, TensorMa
 
 from vllm.cute_utils import EVICT_FIRST, EVICT_LAST, EVICT_NORMAL, _tcgen05
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives import (
+    add_rn,
+    bf16x2_to_f32x2,
     fence_mbarrier_init_cluster,
+    fma_rn,
+    fms_rn,
     load_global_s64_address,
     map_shared_address_to_peer,
     mbarrier_arrive_expect_tx_address,
     mbarrier_init_address,
     mbarrier_wait_address,
     mbarrier_wait_cluster_address,
+    mul_rn,
+    pack_bf16x2_rn,
+    quant_e4m3x2,
+    rsqrt_approx_f32,
 )
 
 HEAD_DIM = 128
@@ -161,20 +169,6 @@ def _st_global_v2_u32_na(addr, v0, v1, *, loc=None, ip=None):
 @dsl_user_op
 def _st_global_u32_na(addr, v0, *, loc=None, ip=None):
     _asm(None, [Int64(addr), Uint32(v0)], "st.global.L1::no_allocate.u32 [$0], $1;", "l,r", True, loc, ip)
-
-
-@dsl_user_op
-def _pack_bf16x2(a, b, *, loc=None, ip=None):
-    return Uint32(_asm(_T.i32(), [Float32(a), Float32(b)], "cvt.rn.bf16x2.f32 $0, $2, $1;", "=r,f,f", False, loc, ip))
-
-
-@dsl_user_op
-def _quant_e4m3x4(v0, v1, v2, v3, *, loc=None, ip=None):
-    return Uint32(_asm(
-        _T.i32(), [Float32(v) for v in (v0, v1, v2, v3)],
-        "{\n\t.reg .b16 lo, hi;\n\tcvt.rn.satfinite.e4m3x2.f32 lo, $2, $1;\n\t"
-        "cvt.rn.satfinite.e4m3x2.f32 hi, $4, $3;\n\tmov.b32 $0, {lo, hi};\n\t}",
-        "=r,f,f,f,f", False, loc, ip))
 
 
 # ---- Swapped-orientation small-M GEMM core ----
@@ -298,9 +292,13 @@ class SwapAbGemm:
 
 class TiledQkvTcgen05(SwapAbGemm):
     def __init__(self, mma_n: int, split_k: int = 8, num_stages: int = 10, kv_fp8: bool = False,
-                 use_pdl: bool = True) -> None:
+                 use_pdl: bool = True, trigger: str = "wait", q_fp8: bool = False) -> None:
         super().__init__(mma_n, split_k, num_stages, use_pdl)
+        # When dependents may launch: "wait" right after this grid's own PDL wait, "start" before it.
+        assert trigger in ("wait", "start")
+        self.trigger = trigger
         self.kv_fp8 = kv_fp8
+        self.q_fp8 = q_fp8
         self.elem_bytes = 1 if kv_fp8 else 2
 
     @cute.jit
@@ -311,14 +309,14 @@ class TiledQkvTcgen05(SwapAbGemm):
         positions: Int64, cos_sin: Int64, slots: Int64,
         q_weight: Int64, k_weight: Int64,
         m: Int32, hq: Int32, hkv: Int32, rope: Int32, page_shift: Int32,
-        eps: Float32, inv_k_scale: Float32, inv_v_scale: Float32,
+        eps: Float32, inv_k_scale: Float32, inv_v_scale: Float32, inv_q_scale: Float32,
         stream: cuda_driver.CUstream,
     ) -> None:
         num_heads = hq + 2 * hkv
         tm_w, tm_x, x_box = self.host_maps(w, x, k, num_heads * HEAD_DIM, m)
         self.kernel(
             tm_w, tm_x, x_box, k, q_out, kv_cache, kv_page_stride, positions, cos_sin, slots,
-            q_weight, k_weight, m, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale,
+            q_weight, k_weight, m, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale, inv_q_scale,
         ).launch(
             grid=(cute.ceil_div(m, self.mma_n) * num_heads * self.split_k, 1, 1),
             block=(256, 1, 1),
@@ -336,7 +334,7 @@ class TiledQkvTcgen05(SwapAbGemm):
         positions: Int64, cos_sin: Int64, slots: Int64,
         q_weight: Int64, k_weight: Int64,
         m: Int32, hq: Int32, hkv: Int32, rope: Int32, page_shift: Int32,
-        eps: Float32, inv_k_scale: Float32, inv_v_scale: Float32,
+        eps: Float32, inv_k_scale: Float32, inv_v_scale: Float32, inv_q_scale: Float32,
     ) -> None:
         stages, split_k, mma_n, max_owned = self.stages, self.split_k, self.mma_n, self.max_owned
         tidx, _, _ = cute.arch.thread_idx()
@@ -400,8 +398,11 @@ class TiledQkvTcgen05(SwapAbGemm):
             self.mma(w_ring, x_ring, wfull, xfull, empty, tmem_full, nk)
         elif warp == 7:
             if cutlass.const_expr(self.use_pdl):
+                if cutlass.const_expr(self.trigger == "start"):
+                    cute.arch.griddepcontrol_launch_dependents()
                 cute.arch.griddepcontrol_wait()
-                cute.arch.griddepcontrol_launch_dependents()
+                if cutlass.const_expr(self.trigger == "wait"):
+                    cute.arch.griddepcontrol_launch_dependents()
             for u in cutlass.range(lane, ntok, 32, unroll=1):
                 tok = Int64(m0 + rank + u * split_k)
                 _st_shared_s64(s_slot + 8 * u, load_global_s64_address(slots + tok * 8, ordered=True))
@@ -436,10 +437,12 @@ class TiledQkvTcgen05(SwapAbGemm):
             w_norm = k_weight
         if cutlass.const_expr(mma_n >= WIDE_EPI_MIN_N):
             self.finish_wide(recv, s_slot, s_pos, warp, lane, head, m0, rank, ntok, w_norm, q_out, kv_cache,
-                             kv_page_stride, cos_sin, q_weight, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale)
+                             kv_page_stride, cos_sin, q_weight, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale,
+                             inv_q_scale)
         else:
             self.finish_narrow(recv, s_slot, s_pos, warp, lane, head, m0, rank, ntok, w_norm, q_out, kv_cache,
-                               kv_page_stride, cos_sin, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale)
+                               kv_page_stride, cos_sin, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale,
+                               inv_q_scale)
 
         if cutlass.const_expr(split_k > 1):
             # No CTA exits while its st.async stores into a peer may be in flight.
@@ -447,10 +450,48 @@ class TiledQkvTcgen05(SwapAbGemm):
             cute.arch.cluster_wait()
 
     @cute.jit
+    def fp8x4(self, w0, w1, inv_scale):
+        """Four BF16 values (two words) times `inv_scale` as saturated E4M3 bytes."""
+        a0, a1 = bf16x2_to_f32x2(w0)
+        a2, a3 = bf16x2_to_f32x2(w1)
+        return quant_e4m3x2(a0, a1, inv_scale) | (quant_e4m3x2(a2, a3, inv_scale) << Uint32(16))
+
+    @cute.jit
+    def q_store(self, q_out, tok, head, hq, d0, w0, w1, inv_q_scale):
+        """q columns d0 .. d0 + 3 of (tok, head): BF16, or E4M3 times `inv_q_scale` (FP8 query)."""
+        index = Int64(tok) * Int64(hq * HEAD_DIM) + Int64(head * HEAD_DIM + d0)
+        if cutlass.const_expr(self.q_fp8):
+            _st_global_u32_na(q_out + index, self.fp8x4(w0, w1, inv_q_scale))
+        else:
+            _st_global_v2_u32_na(q_out + index * 2, w0, w1)
+
+    @cute.jit
+    def kv_store(self, kv_cache, kv_page_stride, page_shift, slot, head, group_k, group_v, inv_k_scale, inv_v_scale,
+                 d0, w0, w1):
+        """K or V columns d0 .. d0 + 3 (BF16 words w0, w1) into the cache row of `slot`: BF16 as is,
+        FP8 from the BF16 values times the inverse scale, as reshape_and_cache_flash."""
+        kv_head = head - group_k
+        offset = Int64(0)
+        scale = inv_k_scale
+        if head >= group_v:
+            kv_head = head - group_v
+            offset = Int64(HEAD_DIM)
+            scale = inv_v_scale
+        page_slots = Int64(1) << Int64(page_shift)
+        entry = Int64(kv_head) * page_slots + (slot & (page_slots - 1))
+        row = (kv_cache + (slot >> Int64(page_shift)) * kv_page_stride
+               + (entry * (2 * HEAD_DIM) + offset + Int64(d0)) * self.elem_bytes)
+        if cutlass.const_expr(self.kv_fp8):
+            _st_global_u32_na(row, self.fp8x4(w0, w1, scale))
+        else:
+            _st_global_v2_u32_na(row, w0, w1)
+
+    @cute.jit
     def finish_wide(self, recv, s_slot, s_pos, warp, lane, head, m0, rank, ntok, w_norm, q_out, kv_cache,
-                    kv_page_stride, cos_sin, q_weight, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale):
+                    kv_page_stride, cos_sin, q_weight, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale, inv_q_scale):
         """8 lanes per token (4 tokens per warp iteration): lane `sl` holds d = 32 j + 4 sl + i
-        (j, i < 4), so recv reads are conflict-free and RoPE pairs stay in-lane."""
+        (j, i < 4), so recv reads are conflict-free and RoPE pairs stay in-lane. Same rounding as
+        finish_narrow: the 32-lane butterfly's xor 16 and 8 steps are the in-lane adds over j."""
         split_k, max_owned = self.split_k, self.max_owned
         group_k = hq
         group_v = hq + hkv
@@ -461,16 +502,15 @@ class TiledQkvTcgen05(SwapAbGemm):
             wv = _ld_global_nc_v4_f32(w_norm + Int64(32 * j + 4 * sl) * 4)
             for i in cutlass.range_constexpr(4):
                 nw[4 * j + i] = wv[i]
-        page_slots = Int64(1) << Int64(page_shift)
         v = cute.make_rmem_tensor(16, Float32)
+        out = cute.make_rmem_tensor(8, Uint32)
 
         for u0 in cutlass.range(warp * 4, ntok, 32, unroll=1):
             u = u0 + sub
             uc = cutlass.min(u, ntok - 1)
             tok = m0 + rank + uc * split_k
             # Issue the cos/sin gathers first (always-valid address) so they overlap the reduction.
-            pos = _ld_shared_s64(s_pos + 8 * uc)
-            row_cs = cos_sin + pos * (HEAD_DIM * 4)
+            row_cs = cos_sin + _ld_shared_s64(s_pos + 8 * uc) * (HEAD_DIM * 4)
             if rope == 0:
                 row_cs = q_weight
             csv = []
@@ -484,65 +524,55 @@ class TiledQkvTcgen05(SwapAbGemm):
                 for j in cutlass.range_constexpr(4):
                     pv = _ld_shared_v4_f32(recv + ((s * max_owned + uc) * HEAD_DIM + 32 * j + 4 * sl) * 4)
                     for i in cutlass.range_constexpr(4):
-                        v[4 * j + i] = v[4 * j + i] + pv[i]
+                        v[4 * j + i] = add_rn(v[4 * j + i], pv[i])
+            for j in cutlass.range_constexpr(4):
+                out[2 * j] = pack_bf16x2_rn(v[4 * j], v[4 * j + 1])
+                out[2 * j + 1] = pack_bf16x2_rn(v[4 * j + 2], v[4 * j + 3])
             slot = _ld_shared_s64(s_slot + 8 * uc)
             if u >= ntok:
                 slot = Int64(-1)
             if head < group_v:
-                ss = Float32(0.0)
+                for j in cutlass.range_constexpr(4):
+                    a0, a1 = bf16x2_to_f32x2(out[2 * j])
+                    a2, a3 = bf16x2_to_f32x2(out[2 * j + 1])
+                    v[4 * j] = a0
+                    v[4 * j + 1] = a1
+                    v[4 * j + 2] = a2
+                    v[4 * j + 3] = a3
+                part = [fma_rn(v[4 * j + 3], v[4 * j + 3], fma_rn(v[4 * j + 2], v[4 * j + 2],
+                        fma_rn(v[4 * j + 1], v[4 * j + 1], mul_rn(v[4 * j], v[4 * j])))) for j in range(4)]
+                ss = add_rn(add_rn(part[0], part[2]), add_rn(part[1], part[3]))
+                for o in cutlass.range_constexpr(3):
+                    ss = add_rn(ss, cute.arch.shuffle_sync_bfly(ss, 4 >> o))
+                rn = rsqrt_approx_f32(fma_rn(ss, Float32(1.0 / HEAD_DIM), eps))
                 for i in cutlass.range_constexpr(16):
-                    ss = ss + v[i] * v[i]
-                ss = ss + cute.arch.shuffle_sync_bfly(ss, 4)
-                ss = ss + cute.arch.shuffle_sync_bfly(ss, 2)
-                ss = ss + cute.arch.shuffle_sync_bfly(ss, 1)
-                rn = cute.math.rsqrt(ss * Float32(1.0 / HEAD_DIM) + eps, approx=True)
-                for i in cutlass.range_constexpr(16):
-                    v[i] = v[i] * rn * nw[i]
+                    v[i] = mul_rn(v[i], mul_rn(rn, nw[i]))
                 if rope != 0:
                     for j in cutlass.range_constexpr(4):
-                        cs = csv[j]
-                        sn = snv[j]
                         for h in cutlass.range_constexpr(2):
                             a = v[4 * j + 2 * h]
                             b = v[4 * j + 2 * h + 1]
-                            v[4 * j + 2 * h] = a * cs[h] - b * sn[h]
-                            v[4 * j + 2 * h + 1] = b * cs[h] + a * sn[h]
+                            v[4 * j + 2 * h] = fms_rn(a, csv[j][h], mul_rn(b, snv[j][h]))
+                            v[4 * j + 2 * h + 1] = fma_rn(b, csv[j][h], mul_rn(a, snv[j][h]))
+                for j in cutlass.range_constexpr(4):
+                    out[2 * j] = pack_bf16x2_rn(v[4 * j], v[4 * j + 1])
+                    out[2 * j + 1] = pack_bf16x2_rn(v[4 * j + 2], v[4 * j + 3])
                 if head < group_k:
                     if u < ntok:
-                        q_row = q_out + (Int64(tok) * Int64(hq * HEAD_DIM) + Int64(head * HEAD_DIM)) * 2
                         for j in cutlass.range_constexpr(4):
-                            _st_global_v2_u32_na(q_row + Int64(32 * j + 4 * sl) * 2,
-                                                 _pack_bf16x2(v[4 * j], v[4 * j + 1]),
-                                                 _pack_bf16x2(v[4 * j + 2], v[4 * j + 3]))
-                elif slot >= 0:
-                    entry = Int64(head - group_k) * page_slots + (slot & (page_slots - 1))
-                    k_row = kv_cache + (slot >> Int64(page_shift)) * kv_page_stride + entry * (2 * HEAD_DIM) * self.elem_bytes
-                    for j in cutlass.range_constexpr(4):
-                        if cutlass.const_expr(self.kv_fp8):
-                            _st_global_u32_na(k_row + Int64(32 * j + 4 * sl), _quant_e4m3x4(
-                                v[4 * j] * inv_k_scale, v[4 * j + 1] * inv_k_scale,
-                                v[4 * j + 2] * inv_k_scale, v[4 * j + 3] * inv_k_scale))
-                        else:
-                            _st_global_v2_u32_na(k_row + Int64(32 * j + 4 * sl) * 2,
-                                                 _pack_bf16x2(v[4 * j], v[4 * j + 1]),
-                                                 _pack_bf16x2(v[4 * j + 2], v[4 * j + 3]))
-            elif slot >= 0:
-                entry = Int64(head - group_v) * page_slots + (slot & (page_slots - 1))
-                v_row = kv_cache + (slot >> Int64(page_shift)) * kv_page_stride + (entry * (2 * HEAD_DIM) + Int64(HEAD_DIM)) * self.elem_bytes
+                            self.q_store(q_out, tok, head, hq, 32 * j + 4 * sl, out[2 * j], out[2 * j + 1], inv_q_scale)
+            if head >= group_k and slot >= 0:
                 for j in cutlass.range_constexpr(4):
-                    if cutlass.const_expr(self.kv_fp8):
-                        _st_global_u32_na(v_row + Int64(32 * j + 4 * sl), _quant_e4m3x4(
-                            v[4 * j] * inv_v_scale, v[4 * j + 1] * inv_v_scale,
-                            v[4 * j + 2] * inv_v_scale, v[4 * j + 3] * inv_v_scale))
-                    else:
-                        _st_global_v2_u32_na(v_row + Int64(32 * j + 4 * sl) * 2,
-                                             _pack_bf16x2(v[4 * j], v[4 * j + 1]),
-                                             _pack_bf16x2(v[4 * j + 2], v[4 * j + 3]))
+                    self.kv_store(kv_cache, kv_page_stride, page_shift, slot, head, group_k, group_v,
+                                  inv_k_scale, inv_v_scale, 32 * j + 4 * sl, out[2 * j], out[2 * j + 1])
 
     @cute.jit
     def finish_narrow(self, recv, s_slot, s_pos, warp, lane, head, m0, rank, ntok, w_norm, q_out, kv_cache,
-                      kv_page_stride, cos_sin, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale):
-        """Few tokens per CTA: one warp per (token, head), 4 contiguous d per lane."""
+                      kv_page_stride, cos_sin, hq, hkv, rope, page_shift, eps, inv_k_scale, inv_v_scale, inv_q_scale):
+        """Few tokens per CTA: one warp per (token, head), lane holds d = 4 lane .. 4 lane + 3. The
+        rounding of the stock chain (projection GEMM to BF16, fused_qk_norm_rope, the cache insert):
+        the split-K partials summed in order and rounded to BF16, then norm and RoPE in FP32 with
+        explicit round-to-nearest ops."""
         split_k, max_owned = self.split_k, self.max_owned
         group_k = hq
         group_v = hq + hkv
@@ -559,59 +589,46 @@ class TiledQkvTcgen05(SwapAbGemm):
             v3 = Float32(0.0)
             for s in cutlass.range_constexpr(split_k):
                 p = _ld_shared_v4_f32(recv + ((s * max_owned + u) * HEAD_DIM + 4 * lane) * 4)
-                v0 = v0 + p[0]
-                v1 = v1 + p[1]
-                v2 = v2 + p[2]
-                v3 = v3 + p[3]
-            out0 = _pack_bf16x2(v0, v1)
-            out1 = _pack_bf16x2(v2, v3)
+                v0 = add_rn(v0, p[0])
+                v1 = add_rn(v1, p[1])
+                v2 = add_rn(v2, p[2])
+                v3 = add_rn(v3, p[3])
+            out0 = pack_bf16x2_rn(v0, v1)
+            out1 = pack_bf16x2_rn(v2, v3)
             slot = _ld_shared_s64(s_slot + 8 * u)
             if head < group_v:
-                ss = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3
+                x0, x1 = bf16x2_to_f32x2(out0)
+                x2, x3 = bf16x2_to_f32x2(out1)
+                ss = fma_rn(x3, x3, fma_rn(x2, x2, fma_rn(x1, x1, mul_rn(x0, x0))))
                 for o in cutlass.range_constexpr(5):
-                    ss = ss + cute.arch.shuffle_sync_bfly(ss, 16 >> o)
-                rn = cute.math.rsqrt(ss * Float32(1.0 / HEAD_DIM) + eps, approx=True)
-                o0 = v0 * rn * nw0
-                o1 = v1 * rn * nw1
-                o2 = v2 * rn * nw2
-                o3 = v3 * rn * nw3
+                    ss = add_rn(ss, cute.arch.shuffle_sync_bfly(ss, 16 >> o))
+                rn = rsqrt_approx_f32(fma_rn(ss, Float32(1.0 / HEAD_DIM), eps))
+                o0 = mul_rn(x0, mul_rn(rn, nw0))
+                o1 = mul_rn(x1, mul_rn(rn, nw1))
+                o2 = mul_rn(x2, mul_rn(rn, nw2))
+                o3 = mul_rn(x3, mul_rn(rn, nw3))
                 if rope != 0:
-                    pos = _ld_shared_s64(s_pos + 8 * u)
-                    row_cs = cos_sin + pos * (HEAD_DIM * 4)
+                    row_cs = cos_sin + _ld_shared_s64(s_pos + 8 * u) * (HEAD_DIM * 4)
                     c0 = _ld_global_nc_f32(row_cs + Int64(2 * lane) * 4)
                     c1 = _ld_global_nc_f32(row_cs + Int64(2 * lane + 1) * 4)
                     sin_row = row_cs + Int64(HEAD_DIM // 2) * 4
                     s0 = _ld_global_nc_f32(sin_row + Int64(2 * lane) * 4)
                     s1 = _ld_global_nc_f32(sin_row + Int64(2 * lane + 1) * 4)
-                    r0 = o0 * c0 - o1 * s0
-                    r1 = o1 * c0 + o0 * s0
-                    r2 = o2 * c1 - o3 * s1
-                    r3 = o3 * c1 + o2 * s1
+                    r0 = fms_rn(o0, c0, mul_rn(o1, s0))
+                    r1 = fma_rn(o1, c0, mul_rn(o0, s0))
+                    r2 = fms_rn(o2, c1, mul_rn(o3, s1))
+                    r3 = fma_rn(o3, c1, mul_rn(o2, s1))
                     o0 = r0
                     o1 = r1
                     o2 = r2
                     o3 = r3
-                out0 = _pack_bf16x2(o0, o1)
-                out1 = _pack_bf16x2(o2, o3)
+                out0 = pack_bf16x2_rn(o0, o1)
+                out1 = pack_bf16x2_rn(o2, o3)
                 if head < group_k:
-                    q_addr = q_out + (Int64(tok) * Int64(hq * HEAD_DIM) + Int64(head * HEAD_DIM)) * 2 + Int64(lane) * 8
-                    _st_global_v2_u32_na(q_addr, out0, out1)
-                elif slot >= 0:
-                    page_slots = Int64(1) << Int64(page_shift)
-                    entry = Int64(head - group_k) * page_slots + (slot & (page_slots - 1))
-                    k_addr = kv_cache + (slot >> Int64(page_shift)) * kv_page_stride + (entry * (2 * HEAD_DIM) + Int64(4 * lane)) * self.elem_bytes
-                    if cutlass.const_expr(self.kv_fp8):
-                        _st_global_u32_na(k_addr, _quant_e4m3x4(o0 * inv_k_scale, o1 * inv_k_scale, o2 * inv_k_scale, o3 * inv_k_scale))
-                    else:
-                        _st_global_v2_u32_na(k_addr, out0, out1)
-            elif slot >= 0:
-                page_slots = Int64(1) << Int64(page_shift)
-                entry = Int64(head - group_v) * page_slots + (slot & (page_slots - 1))
-                v_addr = kv_cache + (slot >> Int64(page_shift)) * kv_page_stride + (entry * (2 * HEAD_DIM) + Int64(HEAD_DIM) + Int64(4 * lane)) * self.elem_bytes
-                if cutlass.const_expr(self.kv_fp8):
-                    _st_global_u32_na(v_addr, _quant_e4m3x4(v0 * inv_v_scale, v1 * inv_v_scale, v2 * inv_v_scale, v3 * inv_v_scale))
-                else:
-                    _st_global_v2_u32_na(v_addr, out0, out1)
+                    self.q_store(q_out, tok, head, hq, 4 * lane, out0, out1, inv_q_scale)
+            if head >= group_k and slot >= 0:
+                self.kv_store(kv_cache, kv_page_stride, page_shift, slot, head, group_k, group_v,
+                              inv_k_scale, inv_v_scale, 4 * lane, out0, out1)
 
 
 def pick_tiled_cfg(m: int, num_heads: int = 10, k: int = 8192, sm_count: int = 148) -> tuple[int, int, int]:
@@ -640,13 +657,14 @@ def pick_tiled_cfg(m: int, num_heads: int = 10, k: int = 8192, sm_count: int = 1
 
 
 @cache
-def compile_tiled(mma_n: int, split_k: int, num_stages: int, kv_fp8: bool = False, use_pdl: bool = True):
+def compile_tiled(mma_n: int, split_k: int, num_stages: int, kv_fp8: bool = False, use_pdl: bool = True,
+                  trigger: str = "wait", q_fp8: bool = False):
     return cute.compile(
-        TiledQkvTcgen05(mma_n, split_k, num_stages, kv_fp8, use_pdl),
+        TiledQkvTcgen05(mma_n, split_k, num_stages, kv_fp8, use_pdl, trigger, q_fp8),
         Int64(0), Int64(0), Int32(8192),
         Int64(0), Int64(0), Int64(16), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
         Int32(1), Int32(8), Int32(1), Int32(1), Int32(4),
-        Float32(1e-5), Float32(1.0), Float32(1.0),
+        Float32(1e-5), Float32(1.0), Float32(1.0), Float32(1.0),
         make_fake_stream(),
         options="--enable-tvm-ffi",
     )
@@ -665,6 +683,9 @@ def fused_ergo_qkv_tiled(
     eps: float,
     inv_scales: tuple[float, float] = (1.0, 1.0),
     use_pdl: bool = True,
+    cfg: tuple[int, int, int] | None = None,
+    inv_q_scale: float | None = None,
+    trigger: str = "wait",
 ) -> torch.Tensor:
     m, k = x.shape
     # The tensor maps assume dense rows and 16-byte aligned bases.
@@ -673,10 +694,13 @@ def fused_ergo_qkv_tiled(
     hkv = kv_cache.shape[1]
     hq = w.shape[0] // HEAD_DIM - 2 * hkv
     kv_fp8 = kv_cache.dtype != torch.bfloat16
+    # FP8 query (q_out FP8 / uint8): E4M3 of the BF16 q times inv_q_scale (an FP32 1 / q_scale).
+    q_fp8 = q_out.dtype != torch.bfloat16
+    assert q_fp8 == (inv_q_scale is not None)
     num_heads = hq + 2 * hkv
     sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
-    mma_n, split_k, num_stages = pick_tiled_cfg(m, num_heads, k, sm_count)
-    fn = compile_tiled(mma_n, split_k, num_stages, kv_fp8, use_pdl)
+    mma_n, split_k, num_stages = cfg or pick_tiled_cfg(m, num_heads, k, sm_count)
+    fn = compile_tiled(mma_n, split_k, num_stages, kv_fp8, use_pdl, trigger, q_fp8)
     fn(
         w.data_ptr(), x.data_ptr(), k,
         q_out.data_ptr(),
@@ -693,6 +717,38 @@ def fused_ergo_qkv_tiled(
         float(eps),
         float(inv_scales[0]),
         float(inv_scales[1]),
+        1.0 if inv_q_scale is None else float(inv_q_scale),
         torch.cuda.current_stream().cuda_stream,
     )
     return q_out
+
+
+def unsupported(weight: torch.Tensor, kv_cache: torch.Tensor, cos_sin_cache: torch.Tensor | None) -> str | None:
+    """Why the kernel cannot serve a layer of this weight, cache and RoPE table, or None."""
+    if weight.dtype != torch.bfloat16 or weight.dim() != 2 or not weight.is_contiguous():
+        return "weight must be a contiguous bf16 [N, K] tensor"
+    if weight.shape[1] % BK or weight.data_ptr() % 16:
+        return f"K = {weight.shape[1]} must be a multiple of {BK}, 16-byte aligned"
+    if kv_cache.dim() != 4 or kv_cache.dtype not in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn):
+        return f"kv_cache {kv_cache.dtype} {tuple(kv_cache.shape)}"
+    _, hkv, page, row = kv_cache.shape
+    if not (row == 2 * HEAD_DIM and page & (page - 1) == 0 and kv_cache.stride()[1:] == (page * row, row, 1)):
+        return f"kv_cache layout {tuple(kv_cache.shape)} {kv_cache.stride()}"
+    if weight.shape[0] % HEAD_DIM or weight.shape[0] // HEAD_DIM <= 2 * hkv:
+        return f"N = {weight.shape[0]} with {hkv} KV heads"
+    if cos_sin_cache is not None and not (
+        cos_sin_cache.dtype == torch.float32 and cos_sin_cache.dim() == 2
+        and cos_sin_cache.shape[1] == HEAD_DIM and cos_sin_cache.is_contiguous()
+    ):
+        return "cos_sin_cache must be a contiguous fp32 [P, 128] tensor"
+    return None
+
+
+def prepare(rows, num_heads: int, k: int, device: torch.device | None = None, kv_fp8=(False, True),
+            q_fp8=(False,)) -> None:
+    """Compile the variants these row counts take (before CUDA graph capture)."""
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    for m in rows:
+        for kv in kv_fp8:
+            for q in q_fp8:
+                compile_tiled(*pick_tiled_cfg(m, num_heads, k, sm_count), kv, q_fp8=q)
