@@ -19,6 +19,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm.platforms import current_platform
 
 from ..configs import ErgoConfig
 
@@ -126,6 +127,21 @@ class ErgoAttention(nn.Module):
             and query_quant is not None
             and query_quant.group_shape.is_per_tensor()
         )
+        # Up to this many rows the tcgen05 kernel runs wqkv and the norm/RoPE/
+        # insert in one launch (0: off); the layer is checked at the first
+        # call with a cache.
+        self.tcgen05_rows = 0
+        if (
+            self.fuse_kv_insert
+            and current_platform.is_device_capability_family(100)
+            and not self.attn.calculate_kv_scales
+        ):
+            from .ops import qkv_tcgen05
+
+            self.tcgen05_rows = qkv_tcgen05.max_rows(
+                self.wqkv.num_heads + 2 * self.wqkv.num_kv_heads
+            )
+        self.tcgen05_inv_scales: list[float] | None = None
 
     def forward(
         self, positions: torch.Tensor, x: torch.Tensor, sequence_parallel: bool
@@ -133,11 +149,17 @@ class ErgoAttention(nn.Module):
         """Under sequence parallelism `x` and the output are token shards."""
         if sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        qkv, _ = self.wqkv(x)
-        if self.fuse_kv_insert:
+        q = None
+        if x.shape[0] <= self.tcgen05_rows:
+            q = self._tcgen05_qkv(x, positions)
+        if q is not None:
+            output = self.attn(q, None, None, output_dtype=x.dtype)
+        elif self.fuse_kv_insert:
+            qkv, _ = self.wqkv(x)
             q = self._qk_norm_rope_kv_insert(qkv, positions)
             output = self.attn(q, None, None, output_dtype=x.dtype)
         else:
+            qkv, _ = self.wqkv(x)
             rope = self.rotary_emb
             ops.fused_qk_norm_rope(
                 qkv,
@@ -169,6 +191,56 @@ class ErgoAttention(nn.Module):
             tensor_model_parallel_all_reduce(output)
             if self.sequence_parallel
             else output
+        )
+
+    def _tcgen05_qkv(
+        self, x: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor | None:
+        """wqkv + `_qk_norm_rope_kv_insert` in one tcgen05 kernel (bitwise the
+        GEMM + fused_qk_norm_rope + cache insert), or None when it cannot run
+        this call: no slots (profiling) or an unsupported layer."""
+        from .ops import qkv_tcgen05
+
+        attn, rope = self.attn, self.rotary_emb
+        _, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
+        if slot_mapping is None or kv_cache.numel() == 0:
+            return None
+        cos_sin = None if rope is None else rope.cos_sin_cache
+        if self.tcgen05_inv_scales is None:
+            if qkv_tcgen05.unsupported(self.wqkv.weight, kv_cache, cos_sin):
+                self.tcgen05_rows = 0
+                return None
+            # FP32 reciprocals, as the stock op: (k, v, q) for FP8 cache/query.
+            scales = (attn._k_scale_float, attn._v_scale_float, attn._q_scale_float)
+            self.tcgen05_inv_scales = (1 / torch.tensor(scales)).tolist()
+            # Every row count's variant now, not mid-serving (eager steps too).
+            n, k = self.wqkv.weight.shape
+            qkv_tcgen05.prepare(
+                range(1, self.tcgen05_rows + 1),
+                n // self.head_dim,
+                k,
+                x.device,
+                kv_fp8=(kv_cache.dtype != torch.bfloat16,),
+                q_fp8=(self.fp8_query,),
+            )
+        inv_k, inv_v, inv_q = self.tcgen05_inv_scales
+        q = x.new_empty(
+            (x.shape[0], self.q_size),
+            dtype=torch.float8_e4m3fn if self.fp8_query else x.dtype,
+        )
+        return qkv_tcgen05.fused_ergo_qkv_tiled(
+            x,
+            self.wqkv.weight,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            positions,
+            cos_sin,
+            slot_mapping,
+            kv_cache,
+            q,
+            self.eps,
+            (inv_k, inv_v) if kv_cache.dtype != torch.bfloat16 else (1.0, 1.0),
+            inv_q_scale=inv_q if self.fp8_query else None,
         )
 
     def _qk_norm_rope_kv_insert(

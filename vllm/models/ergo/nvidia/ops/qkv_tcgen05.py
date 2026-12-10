@@ -755,3 +755,13 @@ def prepare(rows, num_heads: int, k: int, device: torch.device | None = None, kv
         for kv in kv_fp8:
             for q in q_fp8:
                 compile_tiled(*pick_tiled_cfg(m, num_heads, k, sm_count), kv, q_fp8=q)
+
+
+# Normal-path gate: up to this many rows, per output heads (hq + 2 * hkv; Ergo TP8/4/2/1), the
+# kernel beat cuBLAS + fused_muse_spark_qknorm_rope_kv_insert on B300 (workspace gate benchmark).
+_MAX_ROWS = {10: 384, 20: 64, 40: 64, 80: 32}
+
+
+def max_rows(num_heads: int) -> int:
+    """Up to how many rows the normal path should use the kernel (0: never)."""
+    return _MAX_ROWS.get(num_heads, 0)
