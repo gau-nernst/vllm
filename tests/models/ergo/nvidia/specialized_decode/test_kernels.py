@@ -287,7 +287,7 @@ def _gemm(name, weight, mailbox, m):
 @pytest.mark.parametrize("m", GEMM_ROWS)
 @pytest.mark.parametrize("shape", GEMM_SHAPES)
 def test_gemm(m, shape):
-    """Exact GEMMs: the Unpooler below 9 rows, the swapAB GEMM from 9."""
+    """Exact GEMMs: the Unpooler below 18 rows, the swapAB GEMM from 18."""
     name, n, k = shape
     dev = torch.device("cuda")
     torch.manual_seed(m + n + k)

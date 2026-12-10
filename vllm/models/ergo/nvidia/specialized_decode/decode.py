@@ -7,11 +7,12 @@ kernel takes b rows; others run stock.
 
 Per layer, on b = requests * q rows:
 
-    attention  the QKV front (wqkv GEMM, QK norm + RoPE, K/V insert, q into
-               its own buffer), the attention decode (the SWA or global
-               kernel where it supports the layer, else stock), wo GEMM
+    attention  the QKV front (one tcgen05 launch: wqkv GEMM, QK norm + RoPE,
+               K/V insert, q into its own buffer), the attention decode (the
+               SWA or global kernel where it supports the layer, else stock),
+               wo GEMM
                publishing its partial into the attention boundary's mailbox
-               (zero-copy up to 16 rows, cuBLAS + a publish above)
+               (zero-copy: the Unpooler below 18 rows, the swapAB GEMM above)
     boundary   all-reduce + post_attention_norm + gated residual + ffn_norm
     FFN        layer 0: the dense ReLU² MLP, its down partial published
                MoE: the MXFP8 expert input and the shared expert on the aux
@@ -105,15 +106,18 @@ def uniform_decode(md, q: int, b: int) -> bool:
     )
 
 
-# From this many rows the swapAB tcgen05 GEMM beat the Unpooler (and above its
-# 16, cuBLAS + the mailbox's publisher) in the TP8 decode chain.
-SWAPAB_MIN_M = 9
+# From this many rows (two requests) the tcgen05 QKV kernel and swapAB GEMMs
+# beat qkv_front and the Unpooler (cuBLAS + a publish above its 16 rows) in
+# the TP8 real-model forward, by 2-4% per step. At 9 rows each tcgen05 kernel
+# measured slower there (QKV +45-110 us per step, whatever its split), though
+# not in a decode-chain harness without the routed experts.
+TCGEN05_MIN_ROWS = 18
 
 
 class Gemm:
     """out = x @ W^T, published into `mailbox` if given: the Unpooler below
-    SWAPAB_MIN_M rows, the swapAB tcgen05 GEMM (same publish protocol) from
-    there."""
+    TCGEN05_MIN_ROWS rows, the swapAB tcgen05 GEMM (same publish protocol)
+    from there."""
 
     def __init__(
         self,
@@ -123,13 +127,13 @@ class Gemm:
         shape: UnpoolerShape,
         rows: tuple[int, ...],
     ) -> None:
-        small = tuple(m for m in rows if m < SWAPAB_MIN_M)
+        small = tuple(m for m in rows if m < TCGEN05_MIN_ROWS)
         self.unpooler = Unpooler(weight, mailbox, shape=shape, rows=small)
-        big = tuple(m for m in rows if m >= SWAPAB_MIN_M)
+        big = tuple(m for m in rows if m >= TCGEN05_MIN_ROWS)
         self.swapab = SmallMLinear(weight, mailbox, rows=big) if big else None
 
     def run(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] < SWAPAB_MIN_M:
+        if x.shape[0] < TCGEN05_MIN_ROWS:
             return self.unpooler.run(x, out)
         return self.swapab.run(x, out)
 
@@ -247,8 +251,9 @@ class SpecializedDecode:
         # Per attention layer: why it runs the stock attention (None: ours).
         self.attn_fallback: dict[str, str | None] = {}
         attention = layers[0].attention
+        qf.prepare(rows=[b for b in self.rows if b < TCGEN05_MIN_ROWS])
         qkv_tcgen05.prepare(
-            self.rows,
+            [b for b in self.rows if b >= TCGEN05_MIN_ROWS],
             attention.wqkv.weight.shape[0] // attention.head_dim,
             attention.wqkv.weight.shape[1],
             self.device,
@@ -368,11 +373,10 @@ class SpecializedDecode:
         if slot_mapping is None:
             return "no slot mapping"
         rope = attention.rotary_emb
-        return qkv_tcgen05.unsupported(
-            attention.wqkv.weight,
-            kv_cache,
-            None if rope is None else rope.cos_sin_cache,
-        )
+        cos_sin = None if rope is None else rope.cos_sin_cache
+        return qf.unsupported(
+            attention.wqkv.weight, kv_cache, cos_sin
+        ) or qkv_tcgen05.unsupported(attention.wqkv.weight, kv_cache, cos_sin)
 
     def captured(self, b: int, fallback: str | None) -> bool:
         outcome = f"stock forward ({fallback})" if fallback else "specialized decode"
@@ -389,7 +393,12 @@ class SpecializedDecode:
         attention = layer.attention
         attn, rope, b = attention.attn, attention.rotary_emb, x.shape[0]
         md, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
-        q = qkv_tcgen05.fused_ergo_qkv_tiled(
+        front = (
+            qkv_tcgen05.fused_ergo_qkv_tiled
+            if b >= TCGEN05_MIN_ROWS
+            else qf.qkv_front
+        )
+        q = front(
             x,
             attention.wqkv.weight,
             attention.q_norm.weight,
