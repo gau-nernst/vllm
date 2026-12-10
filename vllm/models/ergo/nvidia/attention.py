@@ -223,12 +223,14 @@ class ErgoAttention(nn.Module):
             q_fp8=(self.fp8_query,),
         )
         scales = (attn._k_scale_float, attn._v_scale_float, attn._q_scale_float)
-        self.tcgen05_inv_scales = (1 / torch.tensor(scales, dtype=torch.float32)).tolist()
+        self.tcgen05_inv_scales = (
+            1 / torch.tensor(scales, dtype=torch.float32)
+        ).tolist()
 
     def _tcgen05_qkv(
         self, x: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor | None:
-        """wqkv + `_qk_norm_rope_kv_insert` in one tcgen05 kernel (bitwise the
+        """Wqkv + `_qk_norm_rope_kv_insert` in one tcgen05 kernel (bitwise the
         GEMM + fused_qk_norm_rope + cache insert), or None when it cannot run
         this call: no slots (profiling) or an unsupported layer."""
         from .ops import qkv_tcgen05

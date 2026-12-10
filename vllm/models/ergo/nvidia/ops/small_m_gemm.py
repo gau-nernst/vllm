@@ -1,19 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Small-M BF16 GEMM y[m, n] = x[m, k] @ W[n, k]^T on the swapped-orientation tcgen05 core
-(`SwapAbGemm`: A = 128 W rows, B = mma_n tokens, cluster split-K through DSMEM). A replacement
-for the specialized-decode Unpooler, with its optional zero-copy Lamport publish: the owner CTAs
-multicast y (-0.0 stored as +0.0) into this rank's slot of the next boundary's LamportMailbox at
-stage NEXT_STAGE, and CTA 0 sets ACTIVE_STAGE: the same bytes and stage word as the Unpooler's
-(and the mailbox's own publisher's) for the same y.
+"""Small-M BF16 GEMM y[m, n] = x[m, k] @ W[n, k]^T on the swapped-orientation tcgen05
+core (`SwapAbGemm`: A = 128 W rows, B = mma_n tokens, cluster split-K through DSMEM).
+A replacement for the specialized-decode Unpooler, with its optional zero-copy
+Lamport publish: the owner CTAs multicast y (-0.0 stored as +0.0) into this rank's
+slot of the next boundary's LamportMailbox at stage NEXT_STAGE, and CTA 0 sets
+ACTIVE_STAGE: the same bytes and stage word as the Unpooler's (and the mailbox's own
+publisher's) for the same y.
 
-Numerics: FP32 accumulate in TMEM, split-K partials summed in fixed rank order, BF16 RN out.
-Bitwise reproducible for a fixed config; not bitwise the Unpooler (different summation order).
+Numerics: FP32 accumulate in TMEM, split-K partials summed in fixed rank order, BF16 RN
+out. Bitwise reproducible for a fixed config; not bitwise the Unpooler (different
+summation order).
 
-Epilogue: half a warp per owned token, lane holds 8 consecutive features (one 16-byte store).
+Epilogue: half a warp per owned token, lane holds 8 consecutive features (one 16-byte
+store).
 
-In the TP8 Ergo decode chain it beats the Unpooler from 9 rows and cuBLAS + a separate publish
-above the Unpooler's 16; it loses to the Unpooler below 9 rows.
+The specialized decode uses it from `decode.TCGEN05_MIN_ROWS` rows (the Unpooler
+below).
 """
 
 from functools import cache
@@ -46,25 +49,26 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
     ACTIVE_STAGE,
     NEXT_STAGE,
     fence_mbarrier_init_cluster,
-    pack_bf16x2_rn,
     mbarrier_arrive_expect_tx_address,
     mbarrier_init_address,
     mbarrier_wait_address,
     mbarrier_wait_cluster_address,
+    pack_bf16x2_rn,
     sanitize_negative_zero_u32x4,
     stmc_bf16x8,
     store_global_u32_address,
 )
 
 # Fewest K tiles (of BK) per CTA before splitting K further. In the decode chain o_proj
-# (K=1024) ran faster at split_k=2 (8 K tiles, 128 CTAs, the whole slice in the ring before
-# the PDL wait) than at 1 up to 16 tokens per tile, though split_k=1 won the back-to-back
-# standalone loop. With more tokens the exchange grows: split_k=1 won from 24 (M=18..33),
-# so wider tiles need twice the K tiles per split.
+# (K=1024) ran faster at split_k=2 (8 K tiles, 128 CTAs, the whole slice in the ring
+# before the PDL wait) than at 1 up to 16 tokens per tile, though split_k=1 won the
+# back-to-back standalone loop. With more tokens the exchange grows: split_k=1 won from
+# 24 (M=18..33), so wider tiles need twice the K tiles per split.
 MIN_KTILES_PER_SPLIT = 8
 # 227 KB per block, less the ring's 1024-byte alignment pad and the barriers.
 SMEM_LIMIT = 227 * 1024 - 1536
-# Deeper rings did not help: 13 stages at mma_n=8 ran o_proj (16 K tiles) 0.2 us slower than 12.
+# Deeper rings did not help: 13 stages at mma_n=8 ran o_proj (16 K tiles) 0.2 us slower
+# than 12.
 MAX_STAGES = 12
 
 
@@ -97,9 +101,9 @@ def _st_global_v4_u32_na(addr, v0, v1, v2, v3, *, loc=None, ip=None):
 
 
 def pick_cfg(m: int, n: int, k: int, sm_count: int = 148) -> tuple[int, int, int]:
-    """(mma_n, split_k, num_stages): the largest split_k that keeps one wave and at least
-    MIN_KTILES_PER_SPLIT (x2 above 16 tokens per tile) K tiles per CTA; the stage ring as deep as smem allows beside the
-    split-K receive buffer."""
+    """(mma_n, split_k, num_stages): the largest split_k that keeps one wave and at
+    least MIN_KTILES_PER_SPLIT (x2 above 16 tokens per tile) K tiles per CTA; the
+    stage ring as deep as smem allows beside the split-K receive buffer."""
     mma_n = min(128, max(8, (m + 7) // 8 * 8))
     tiles = (m + mma_n - 1) // mma_n * (n // HEAD_DIM)
     ktiles = k // BK
@@ -128,24 +132,22 @@ class SmallMGemm(SwapAbGemm):
         mma_n: int,
         split_k: int,
         num_stages: int,
-        use_pdl: bool = True,
         *,
         publish: bool = False,
-        store_y: bool = True,
         tp: int = 1,
         rank: int = 0,
         capacity: int = 1,
     ) -> None:
-        super().__init__(mma_n, split_k, num_stages, use_pdl)
-        assert store_y or publish
-        # Split-K partials in their own buffer when it fits beside the ring: the cluster barrier
-        # that orders the peers' st.async after this CTA's mbarrier init then completes long
-        # before the drain, instead of waiting for every peer's last MMA (W ring free).
+        super().__init__(mma_n, split_k, num_stages, use_pdl=True)
+        # Split-K partials in their own buffer when it fits beside the ring: the cluster
+        # barrier that orders the peers' st.async after this CTA's mbarrier init then
+        # completes long before the drain, instead of waiting for every peer's last MMA
+        # (W ring free).
         self.recv_bytes = split_k * self.max_owned * HEAD_DIM * 4
         ring = num_stages * (W_STAGE + self.x_stage)
         self.sep_recv = split_k > 1 and ring + self.recv_bytes <= SMEM_LIMIT
         assert ring <= SMEM_LIMIT
-        self.publish, self.store_y = publish, store_y
+        self.publish = publish
         self.tp, self.trank, self.capacity = tp, rank, capacity
 
     @cute.jit
@@ -234,13 +236,14 @@ class SmallMGemm(SwapAbGemm):
         s_stage = Int32(meta.toint())
 
         if warp == 0:
-            # wfull, xfull, empty [stages], tmem_full, recv_bar are contiguous, all of count 1:
-            # spread over the lanes (one thread initializing ~40 took ~0.3 us before the first TMA).
+            # wfull, xfull, empty [stages], tmem_full, recv_bar are contiguous, all of
+            # count 1: spread over the lanes (one thread initializing ~40 took ~0.3 us
+            # before the first TMA).
             for i in cutlass.range(lane, 3 * stages + 2, 32, unroll=1):
                 mbarrier_init_address(wfull + 8 * i, Int32(1))
             fence_mbarrier_init_cluster()
             cute.arch.sync_warp()
-            if cutlass.const_expr(split_k > 1):
+            if cutlass.const_expr(split_k > 1):  # noqa: SIM102
                 if lane == 0 and ntok > 0:
                     mbarrier_arrive_expect_tx_address(
                         recv_bar, split_k * ntok * (HEAD_DIM * 4)
@@ -250,7 +253,8 @@ class SmallMGemm(SwapAbGemm):
             nvvm.prefetch(tm_x.get_ptr().ir_value(), tensormap=True)
         cute.arch.sync_threads()
         if cutlass.const_expr(self.sep_recv):
-            # Matched by the wait before the drain: peers' recv barriers are initialized and armed.
+            # Matched by the wait before the drain: peers' recv barriers are initialized
+            # and armed.
             cute.arch.cluster_arrive_relaxed()
 
         if warp == 4:
@@ -269,7 +273,7 @@ class SmallMGemm(SwapAbGemm):
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
                 cute.arch.griddepcontrol_launch_dependents()
-            if cutlass.const_expr(self.publish):
+            if cutlass.const_expr(self.publish):  # noqa: SIM102
                 # The consumer advanced NEXT_STAGE before this grid's wait returned.
                 if lane == 0:
                     stage = _ld_volatile_u32(stage_state + NEXT_STAGE * 4)
@@ -277,8 +281,8 @@ class SmallMGemm(SwapAbGemm):
                     if bidx == 0:
                         store_global_u32_address(stage_state + ACTIVE_STAGE * 4, stage)
         else:
-            # TMEM is allocated after the wait: a prelaunched CTA must not hold it while the
-            # predecessor still runs.
+            # TMEM is allocated after the wait: a prelaunched CTA must not hold it while
+            # the predecessor still runs.
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
             if warp == 0:
@@ -291,12 +295,13 @@ class SmallMGemm(SwapAbGemm):
         if cutlass.const_expr(self.sep_recv):
             cute.arch.cluster_wait()
         elif cutlass.const_expr(split_k > 1):
-            # Every CTA's MMAs are done (its W ring is free for partials) and its recv barrier is armed.
+            # Every CTA's MMAs are done (its W ring is free for partials) and its recv
+            # barrier is armed.
             cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         if warp < 4:
             self.drain(recv, recv_bar, tidx, warp, rank, rows)
-        if cutlass.const_expr(split_k > 1):
+        if cutlass.const_expr(split_k > 1):  # noqa: SIM102
             if ntok > 0:
                 mbarrier_wait_cluster_address(recv_bar, Int32(0))
         else:
@@ -323,8 +328,7 @@ class SmallMGemm(SwapAbGemm):
                 words = []
                 for i in cutlass.range_constexpr(4):
                     words.append(pack_bf16x2_rn(v[2 * i], v[2 * i + 1]))
-                if cutlass.const_expr(self.store_y):
-                    _st_global_v4_u32_na(y + (tok * Int64(n) + col) * 2, *words)
+                _st_global_v4_u32_na(y + (tok * Int64(n) + col) * 2, *words)
                 if cutlass.const_expr(self.publish):
                     element = (
                         (stage * self.tp + self.trank) * self.capacity + tok
@@ -344,9 +348,7 @@ def compile_gemm(
     mma_n: int,
     split_k: int,
     num_stages: int,
-    use_pdl: bool = True,
     publish: bool = False,
-    store_y: bool = True,
     tp: int = 1,
     rank: int = 0,
     capacity: int = 1,
@@ -356,9 +358,7 @@ def compile_gemm(
             mma_n,
             split_k,
             num_stages,
-            use_pdl,
             publish=publish,
-            store_y=store_y,
             tp=tp,
             rank=rank,
             capacity=capacity,
@@ -376,35 +376,12 @@ def compile_gemm(
     )
 
 
-def small_m_gemm(
-    x: torch.Tensor, w: torch.Tensor, y: torch.Tensor, cfg=None, use_pdl: bool = True
-) -> torch.Tensor:
-    """Y = x @ w^T, plain store (no mailbox)."""
-    m, k = x.shape
-    n = w.shape[0]
-    _check(x, w, y)
-    cfg = cfg or pick_cfg(
-        m, n, k, torch.cuda.get_device_properties(x.device).multi_processor_count
-    )
-    compile_gemm(*cfg, use_pdl=use_pdl)(
-        w.data_ptr(),
-        x.data_ptr(),
-        y.data_ptr(),
-        n,
-        k,
-        m,
-        0,
-        0,
-        torch.cuda.current_stream().cuda_stream,
-    )
-    return y
-
-
 def _check(x, w, y):
     m, k = x.shape
     n = w.shape[0]
     for t in (x, w, y):
-        # The tensor maps and 16-byte stores assume dense rows and 16-byte aligned bases.
+        # The tensor maps and 16-byte stores assume dense rows and 16-byte aligned
+        # bases.
         assert (
             t.dtype == torch.bfloat16 and t.is_contiguous() and t.data_ptr() % 16 == 0
         )
@@ -417,9 +394,9 @@ def _check(x, w, y):
 
 
 class SmallMLinear:
-    """Drop-in for the specialized-decode `Unpooler` (same `run(x, out)`): one [N, K] weight,
-    optionally publishing into `mailbox` (a LamportMailbox of width N). Compiles the configs
-    for `rows` at build; `run` is graph-capturable."""
+    """Drop-in for the specialized-decode `Unpooler` (same `run(x, out)`): one [N, K]
+    weight, optionally publishing into `mailbox` (a LamportMailbox of width N).
+    Compiles the configs for `rows` at build; `run` is graph-capturable."""
 
     def __init__(
         self,
@@ -427,15 +404,11 @@ class SmallMLinear:
         mailbox=None,
         *,
         rows=(1,),
-        use_pdl: bool = True,
-        store_y: bool = True,
-        cfg: tuple[int, int, int] | None = None,
     ) -> None:
         self.n, self.k = map(int, weight.shape)
         self.weight = weight
         self.sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
-        self.fixed_cfg = cfg
-        self.options = dict(use_pdl=use_pdl, store_y=store_y or mailbox is None)
+        self.options: dict = {}
         self.stage_addr = self.mc_addr = 0
         if mailbox is not None:
             assert mailbox.width == self.n
@@ -454,8 +427,7 @@ class SmallMLinear:
             self._kernel(m)
 
     def _kernel(self, m: int):
-        cfg = self.fixed_cfg or pick_cfg(m, self.n, self.k, self.sms)
-        return compile_gemm(*cfg, **self.options)
+        return compile_gemm(*pick_cfg(m, self.n, self.k, self.sms), **self.options)
 
     def run(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         m = int(x.shape[0])
@@ -473,4 +445,3 @@ class SmallMLinear:
             torch.cuda.current_stream().cuda_stream,
         )
         return out
-

@@ -135,6 +135,7 @@ class Gemm:
     def run(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         if x.shape[0] < TCGEN05_MIN_ROWS:
             return self.unpooler.run(x, out)
+        assert self.swapab is not None
         return self.swapab.run(x, out)
 
 
@@ -394,9 +395,7 @@ class SpecializedDecode:
         attn, rope, b = attention.attn, attention.rotary_emb, x.shape[0]
         md, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
         front = (
-            qkv_tcgen05.fused_ergo_qkv_tiled
-            if b >= TCGEN05_MIN_ROWS
-            else qf.qkv_front
+            qkv_tcgen05.fused_ergo_qkv_tiled if b >= TCGEN05_MIN_ROWS else qf.qkv_front
         )
         q = front(
             x,

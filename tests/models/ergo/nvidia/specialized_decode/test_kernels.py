@@ -226,7 +226,6 @@ def test_qkv_tcgen05(m, kind, use_rope, hq, hkv):
     assert torch.equal(cache, cache_ref)
 
 
-
 @pytest.mark.parametrize("m", [1, 9, 64, 200])
 @pytest.mark.parametrize("use_rope", [True, False])
 @pytest.mark.parametrize("hq,hkv", [(8, 1), (64, 8)])
@@ -269,6 +268,7 @@ def test_qkv_tcgen05_vs_normal_path(m, use_rope, hq, hkv):
     assert torch.equal(cache, cache_ref)
     diff = (q.view(torch.uint8).int() - q_ref.view(torch.uint8).int()).abs()
     assert diff.max() <= 1 and (diff > 0).float().mean() < 1e-3
+
 
 # wo and shared down share the [8192, 1024] shape.
 GEMM_SHAPES = [("wo", 8192, 1024), ("shared_up", 1024, 8192)]
