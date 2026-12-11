@@ -12,7 +12,7 @@ Per layer, on b = requests * q rows:
                SWA or global kernel where it supports the layer, else stock),
                wo GEMM
                publishing its partial into the attention boundary's mailbox
-               (zero-copy: the Unpooler below 18 rows, the swapAB GEMM above)
+               (zero-copy, the swapAB tcgen05 GEMM)
     boundary   all-reduce + post_attention_norm + gated residual + ffn_norm
     FFN        layer 0: the dense ReLU² MLP, its down partial published
                MoE: the MXFP8 expert input and the shared expert on the aux
@@ -50,13 +50,6 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.attention.kv_forma
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.attention.qkv_front import (  # noqa: E501
     inverse_scales as muse_inverse_scales,
 )
-from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.policy import (
-    OPROJ,
-    UnpoolerShape,
-)
-from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.gemm.unpooler import (
-    Unpooler,
-)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import aux_stream
 from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
@@ -75,11 +68,6 @@ logger = init_logger(__name__)
 
 # The routed experts' GEMM tile (tokens): the op's own pick at 9 tokens.
 ROUTING_TILE = 8
-
-# Small-M package GEMM tactic (splits, K per warp, accumulators) of the
-# [1024, 8192] shared expert up projection at TP8, picked by microbenchmark
-# at 9 rows.
-SHARED_UP = UnpoolerShape(2, 512, 1, OPROJ.token_tile)
 
 
 def inverse_scales(attn: nn.Module) -> tuple[float, float]:
@@ -106,38 +94,6 @@ def uniform_decode(md, q: int, b: int) -> bool:
     )
 
 
-# The swapAB GEMMs replace the Unpooler from this many rows (two requests),
-# measured in the TP8 real-model forward on one synthetic input per row count;
-# the QKV kernel runs at every row count (c=1 checked over inputs: with Zipf
-# routing -38 us per step, and in serving).
-TCGEN05_MIN_ROWS = 18
-
-
-class Gemm:
-    """out = x @ W^T, published into `mailbox` if given: the Unpooler below
-    TCGEN05_MIN_ROWS rows, the swapAB tcgen05 GEMM (same publish protocol)
-    from there."""
-
-    def __init__(
-        self,
-        weight: torch.Tensor,
-        mailbox=None,
-        *,
-        shape: UnpoolerShape,
-        rows: tuple[int, ...],
-    ) -> None:
-        small = tuple(m for m in rows if m < TCGEN05_MIN_ROWS)
-        self.unpooler = Unpooler(weight, mailbox, shape=shape, rows=small)
-        big = tuple(m for m in rows if m >= TCGEN05_MIN_ROWS)
-        self.swapab = SmallMLinear(weight, mailbox, rows=big) if big else None
-
-    def run(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] < TCGEN05_MIN_ROWS:
-            return self.unpooler.run(x, out)
-        assert self.swapab is not None
-        return self.swapab.run(x, out)
-
-
 class DecodeLayer:
     """One decoder layer's ops, bound at build."""
 
@@ -151,11 +107,8 @@ class DecodeLayer:
     ) -> None:
         attention = layer.attention
         self.attention = attention
-        self.wo = Gemm(
-            attention.wo.weight,
-            attention_boundary.mailboxes[0],
-            shape=OPROJ,
-            rows=rows,
+        self.wo = SmallMLinear(
+            attention.wo.weight, attention_boundary.mailboxes[0], rows=rows
         )
         eps = layer.post_attention_norm.variance_epsilon
         self.attention_boundary = attention_boundary.bind(
@@ -173,15 +126,10 @@ class DecodeLayer:
         self.moe = isinstance(ffn, ErgoMoE)
         experts = None
         if self.moe:
-            self.shared_down = Gemm(
-                ffn.shared_expert.down_proj.weight,
-                ffn_boundary.mailboxes[1],
-                shape=OPROJ,
-                rows=rows,
+            self.shared_down = SmallMLinear(
+                ffn.shared_expert.down_proj.weight, ffn_boundary.mailboxes[1], rows=rows
             )
-            self.shared_up = Gemm(
-                ffn.shared_expert.up_proj.weight, shape=SHARED_UP, rows=rows
-            )
+            self.shared_up = SmallMLinear(ffn.shared_expert.up_proj.weight, rows=rows)
             routed = ffn.experts.routed_experts
             self.routed = routed
             self.kernel = routed.quant_method.moe_kernel

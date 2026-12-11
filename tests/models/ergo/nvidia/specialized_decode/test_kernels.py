@@ -274,27 +274,23 @@ def test_qkv_tcgen05_vs_normal_path(m, use_rope, hq, hkv):
 GEMM_SHAPES = [("wo", 8192, 1024), ("shared_up", 1024, 8192)]
 
 
-def _gemm(name, weight, mailbox, m):
-    from vllm.models.ergo.nvidia.specialized_decode.decode import SHARED_UP, Gemm
-    from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.policy import (  # noqa: E501
-        OPROJ,
-    )
+def _gemm(weight, mailbox, m):
+    from vllm.models.ergo.nvidia.ops.small_m_gemm import SmallMLinear
 
-    shape = SHARED_UP if name == "shared_up" else OPROJ
-    return Gemm(weight, mailbox, shape=shape, rows=(m,))
+    return SmallMLinear(weight, mailbox, rows=(m,))
 
 
 @pytest.mark.parametrize("m", GEMM_ROWS)
 @pytest.mark.parametrize("shape", GEMM_SHAPES)
 def test_gemm(m, shape):
-    """Exact GEMMs: the Unpooler below 18 rows, the swapAB GEMM from 18."""
-    name, n, k = shape
+    """Exact GEMMs (small integer operands)."""
+    _, n, k = shape
     dev = torch.device("cuda")
     torch.manual_seed(m + n + k)
     weight = (torch.randint(-2, 3, (n, k), device=dev) / 8).bfloat16()
     x = (torch.randint(-2, 3, (m, k), device=dev) / 4).bfloat16()
     out = torch.empty(m, n, device=dev, dtype=torch.bfloat16)
-    _gemm(name, weight, None, m).run(x, out)
+    _gemm(weight, None, m).run(x, out)
     assert torch.equal(out, x @ weight.t())
 
 
@@ -325,7 +321,7 @@ def _gemm_mailbox_rank(rank, store):
                 dist.barrier()
                 torch.manual_seed(1000 * rank + m + n + k)
                 weight = (torch.randint(-2, 3, (n, k), device=dev) / 8).bfloat16()
-                gemm = _gemm(name, weight, mailbox, m)
+                gemm = _gemm(weight, mailbox, m)
                 x = (torch.randint(-2, 3, (m, k), device=dev) / 4).bfloat16()
                 out = torch.empty(m, n, device=dev, dtype=torch.bfloat16)
                 if m in (16, max(GEMM_ROWS)):

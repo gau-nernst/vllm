@@ -15,8 +15,7 @@ summation order).
 Epilogue: half a warp per owned token, lane holds 8 consecutive features (one 16-byte
 store).
 
-The specialized decode uses it from `decode.TCGEN05_MIN_ROWS` rows (the Unpooler
-below).
+The specialized decode uses it for wo and the shared expert at every row count.
 """
 
 from functools import cache
