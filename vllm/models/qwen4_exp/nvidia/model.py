@@ -73,6 +73,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     spec_decode_needs_target_embed,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -526,6 +527,11 @@ class Qwen4ExpModel(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size, config.hidden_size
             )
+            offloader = get_offloader()
+            if offloader.supports_tower_offload:
+                (self.embed_tokens,) = offloader.wrap_modules(
+                    (m for m in (self.embed_tokens,)), prefix=f"{prefix}.embed_tokens"
+                )
         else:
             self.embed_tokens = PPMissingLayer()
 
