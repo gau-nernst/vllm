@@ -106,11 +106,10 @@ def uniform_decode(md, q: int, b: int) -> bool:
     )
 
 
-# From this many rows (two requests) the tcgen05 QKV kernel and swapAB GEMMs
-# beat qkv_front and the Unpooler (cuBLAS + a publish above its 16 rows) in
-# the TP8 real-model forward, by 2-4% per step. At 9 rows each tcgen05 kernel
-# measured slower there (QKV +45-110 us per step, whatever its split), though
-# not in a decode-chain harness without the routed experts.
+# The swapAB GEMMs replace the Unpooler from this many rows (two requests),
+# measured in the TP8 real-model forward on one synthetic input per row count;
+# the QKV kernel runs at every row count (c=1 checked over inputs: with Zipf
+# routing -38 us per step, and in serving).
 TCGEN05_MIN_ROWS = 18
 
 
@@ -252,9 +251,8 @@ class SpecializedDecode:
         # Per attention layer: why it runs the stock attention (None: ours).
         self.attn_fallback: dict[str, str | None] = {}
         attention = layers[0].attention
-        qf.prepare(rows=[b for b in self.rows if b < TCGEN05_MIN_ROWS])
         qkv_tcgen05.prepare(
-            [b for b in self.rows if b >= TCGEN05_MIN_ROWS],
+            self.rows,
             attention.wqkv.weight.shape[0] // attention.head_dim,
             attention.wqkv.weight.shape[1],
             self.device,
@@ -394,10 +392,7 @@ class SpecializedDecode:
         attention = layer.attention
         attn, rope, b = attention.attn, attention.rotary_emb, x.shape[0]
         md, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
-        front = (
-            qkv_tcgen05.fused_ergo_qkv_tiled if b >= TCGEN05_MIN_ROWS else qf.qkv_front
-        )
-        q = front(
+        q = qkv_tcgen05.fused_ergo_qkv_tiled(
             x,
             attention.wqkv.weight,
             attention.q_norm.weight,
