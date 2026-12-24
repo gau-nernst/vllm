@@ -316,7 +316,7 @@ class DrafterComm:
         bf16_words = HIDDEN // 2
         self.ar = LamportRows(group, device, (2, tp, ROWS_CAP, bf16_words), PAIR_SENT)
         self.context = LamportRows(
-            group, device, (CONTEXT_ROWS_CAP, bf16_words), PAIR_SENT
+            group, device, (2, CONTEXT_ROWS_CAP, bf16_words), PAIR_SENT
         )
         self.logits = None
         if vocab_shard and vocab_shard % 8 == 0:
@@ -361,13 +361,13 @@ class DrafterComm:
 
     # -- gathers ------------------------------------------------------------------
 
-    def _gather(self, lamport, shard, cap, out_shape):
+    def _gather(self, lamport, shard, cap, out_shape, index=None):
         rows, width = shard.shape
         words = width * shard.element_size() // 4
         if not 1 <= rows <= cap or not shard.is_contiguous():
             return None
         kernel = compile_gather(self.tp, words, cap, PAIR_SENT, True, True, self.device)
-        box, mc = lamport.view()
+        box, mc = lamport.view(index)
         out = shard.new_empty(out_shape)
         frags = words * self.tp // 4
         kernel(
@@ -384,9 +384,12 @@ class DrafterComm:
         """The column-parallel context projection's [M, 7168 / TP] -> [M, 7168]."""
         if shard.dtype != torch.bfloat16 or shard.shape[1] * self.tp != HIDDEN:
             return None
-        return self._gather(
-            self.context, shard, CONTEXT_ROWS_CAP, (shard.shape[0], HIDDEN)
-        )
+        # A prefill's last tokens are gathered right before the graph gathers its first,
+        # with no collective in between. In one mailbox, a rank that is done with the
+        # first could overwrite what a slower one hasn't read, which then waits forever.
+        index = int(torch.cuda.is_current_stream_capturing())
+        shape = (shard.shape[0], HIDDEN)
+        return self._gather(self.context, shard, CONTEXT_ROWS_CAP, shape, index)
 
     def gather_logits(self, shard):
         """The vocab-parallel lm_head's [M, V / TP] -> [M, V] (BF16)."""

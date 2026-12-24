@@ -140,6 +140,7 @@ def _check_gathers(comm, rank, world, device):
             expect = full.clone()
             expect[0, 1] = 0.0
             assert torch.equal(got.cpu().view(torch.int16), expect.view(torch.int16))
+            torch.distributed.barrier()  # no rank may gather again before all have read
     vs = comm.vocab_shard
     for rows in (4, 16, 64):
         g = torch.Generator(device="cpu").manual_seed(1000 + rows)
@@ -148,6 +149,50 @@ def _check_gathers(comm, rank, world, device):
         got = comm.gather_logits(shard)
         assert got is not None
         assert torch.equal(got.cpu().view(torch.int16), full.view(torch.int16))
+
+
+def _check_slow_reader(rank, tp, world, device):
+    """As at a prompt's end: the tail's gather, then the graph's, with nothing between
+    them that waits for the other ranks. Rank 1 reads 20 us late, so the others have
+    sent the second before it has read the first."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.drafter import comm as module
+
+    load = module.load_volatile
+
+    @module.asm()
+    def spin():
+        code = "{ .reg .u64 a, b; .reg .pred p; mov.u64 a, %clock64; again: "
+        code += "mov.u64 b, %clock64; sub.u64 b, b, a; setp.lt.u64 p, b, 38000; "
+        return code + "@p bra again; }", "~{memory}", ()
+
+    def slow_load(*args, **kwargs):
+        spin()
+        return load(*args, **kwargs)
+
+    module.compile_gather.cache_clear()
+    if rank == 1:
+        module.load_volatile = slow_load
+    try:
+        comm = module.DrafterComm(tp.device_group, device, world, rank)
+        g = torch.Generator(device="cpu").manual_seed(3)
+        full = torch.randn(2, 8, module.HIDDEN, generator=g).to(torch.bfloat16)
+        tail, first = full.view(2, 8, world, -1)[:, :, rank].contiguous().to(device)
+        comm.gather_context(tail)  # compiles
+        torch.accelerator.synchronize()
+        torch.distributed.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            staged = comm.gather_context(first)
+        for _ in range(20):
+            got = comm.gather_context(tail)
+            graph.replay()
+            torch.accelerator.synchronize()
+            assert torch.equal(got.cpu(), full[0])
+            assert torch.equal(staged.cpu(), full[1])
+            torch.distributed.barrier()
+    finally:
+        module.load_volatile = load
+        module.compile_gather.cache_clear()
 
 
 def _check_query_gather(dcp, rank, world, device):
@@ -270,6 +315,7 @@ def _worker(rank, world, port, result):
         _check_ar_norm(comm, rank, world, device)
         _check_stock_ar_norm(comm, rank, world, device)
         _check_gathers(comm, rank, world, device)
+        _check_slow_reader(rank, tp, world, device)
         dcp = DraftDcp(tp.device_group, device, world, rank, 64 // world, ROWS_CAP)
         _check_query_gather(dcp, rank, world, device)
         _check_value(dcp, rank, world, device)
